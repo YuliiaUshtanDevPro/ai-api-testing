@@ -1,0 +1,71 @@
+name: API regression (Newman)
+
+on:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 7 * * 2" # every Tuesday 07:00 UTC
+
+permissions:
+  contents: write # push reports to gh-pages
+
+concurrency:
+  group: api-regression-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  newman:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install Newman + htmlextra
+        run: npm install --no-save newman@6.2.1 newman-reporter-htmlextra@1.23.1
+
+      - name: Run collection
+        id: run
+        run: |
+          mkdir -p report
+          set +e
+          npx newman run collections/petstore-crud.postman_collection.json \
+            -r cli,json,htmlextra \
+            --reporter-json-export report/results.json \
+            --reporter-htmlextra-export report/index.html \
+            --reporter-htmlextra-title "Petstore CRUD regression"
+          echo "exit=$?" >> "$GITHUB_OUTPUT"
+
+      - name: Assertion summary
+        run: |
+          node -e '
+          const r=require("./report/results.json").run.stats.assertions;
+          const s=`### Newman assertions\n- total: ${r.total}\n- passed: ${r.total-r.failed}\n- failed: ${r.failed}\n`;
+          console.log(s); require("fs").appendFileSync(process.env.GITHUB_STEP_SUMMARY,s);'
+
+      - name: Publish report to GitHub Pages
+        if: github.event_name != 'pull_request'
+        run: |
+          RUN=runs/${{ github.run_number }}
+          git fetch origin gh-pages || true
+          git worktree add -B gh-pages "$RUNNER_TEMP/pages" $(git rev-parse --verify -q origin/gh-pages || echo HEAD) 2>/dev/null \
+            || git worktree add --orphan -b gh-pages "$RUNNER_TEMP/pages"
+          cd "$RUNNER_TEMP/pages"
+          mkdir -p "$RUN"
+          cp "$GITHUB_WORKSPACE"/report/index.html "$RUN/index.html"
+          cp "$GITHUB_WORKSPACE"/report/index.html index.html   # latest = permanent link
+          touch .nojekyll
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A && git commit -m "Report for run ${{ github.run_number }}"
+          git push origin gh-pages
+
+      - name: Upload report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: newman-report
+          path: report/
+
+      - name: Fail job if Newman failed
+        if: steps.run.outputs.exit != '0'
+        run: exit 1
